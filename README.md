@@ -36,7 +36,7 @@ thread, all symbols.
 Datasets from <https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/>, not stored in the repository:
 `01302019.NASDAQ_ITCH50.gz` (2019-01-30) and `S121825-v50.txt.gz` (2025-12-18).
 
-Machine: Intel Core i7-1165G7, WSL2 (kernel 5.10.16.3), GCC 13.3.0, `-O3 -DNDEBUG`.
+Machine: Intel Core i7-1165G7, WSL2 (kernel 5.10.16.3), GCC 13.3.0, `-O2 -DNDEBUG`.
 
 Run one pass at a time when reading from a pipe:
 

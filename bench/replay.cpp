@@ -1,18 +1,19 @@
 // Replay of recorded ITCH 5.0 messages in two modes: throughput and latency.
-// Usage: fastbook_replay FILE [--warmup N] [--max-messages N] [--chunk-mb N]
+// Usage: fastbook_replay FILE [--max-messages N] [--warmup N] [--chunk-mb N]
 //                       [--pass throughput|latency|both]
 // Parameters:
 //   FILE: uncompressed ITCH 5.0 file, or /dev/stdin (a pipe needs a single --pass)
 //   --warmup N: drop the first N timed messages from the histograms (default 1M)
 //   --max-messages N: stop after N frames, counting skipped and bad ones (default 0 = whole file)
 //   --chunk-mb N: read N MB at a time (default 64)
-//   --pass: which pass to run (latency/throughput)
+//   --pass: throughput, latency or both (default both)
 #include <fastbook/itch/order_book_builder.h>
 #include <fastbook/itch/parser.h>
 #include <fastbook/order_book.h>
 #include <fastbook/utils/byte_order.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -131,7 +132,7 @@ private:
         return ((kSub + sub + 1) << (b - kSubBits)) - 1;
     }
 
-    std::vector<std::uint32_t> linear_ = std::vector<std::uint32_t>(kLinear);
+    std::vector<std::uint64_t> linear_ = std::vector<std::uint64_t>(kLinear);
     std::array<std::uint64_t, 64 * kSub> log_{};
     std::uint64_t total_ = 0;
     std::uint64_t max_ = 0;
@@ -275,7 +276,7 @@ std::string cpu_model() {
     return "unknown";
 }
 
-void print_book_errors(const OrderBookBuilder& builder, std::size_t bad_side) {
+void print_book_errors(const OrderBookBuilder& builder) {
     std::array<std::uint64_t, fastbook::COUNT> sum{};
     for (std::uint32_t loc = 0; loc <= 0xFFFF; ++loc) {
         const auto& book = builder.book(static_cast<std::uint16_t>(loc));
@@ -286,8 +287,8 @@ void print_book_errors(const OrderBookBuilder& builder, std::size_t bad_side) {
     std::cout << "  book errors: order_id_exists=" << sum[fastbook::ORDER_ID_EXISTS]
               << " order_id_not_found=" << sum[fastbook::ORDER_ID_NOT_FOUND]
               << " insufficient_quantity=" << sum[fastbook::INSUFFICIENT_QUANTITY]
-              << " invalid_quantity=" << sum[fastbook::INVALID_QUANTITY] << " bad_side=" << bad_side
-              << "\n";
+              << " invalid_quantity=" << sum[fastbook::INVALID_QUANTITY]
+              << " bad_side=" << builder.bad_side() << "\n";
 }
 
 // Bytes left over at end of file mean the last frame is cut off.
@@ -295,6 +296,17 @@ bool check_tail(std::size_t tail) {
     if (tail == 0) return true;
     std::cerr << "truncated input: " << tail << " bytes of an incomplete frame at end of file\n";
     return false;
+}
+
+struct PageFaults {
+    long minor = 0;
+    long major = 0;
+};
+
+PageFaults page_faults() {
+    rusage usage{};
+    ::getrusage(RUSAGE_SELF, &usage);
+    return {usage.ru_minflt, usage.ru_majflt};
 }
 
 void print_stats(const ParseStats& s) {
@@ -323,6 +335,7 @@ bool throughput_pass(const Options& o) {
     std::uint64_t bytes = 0;
     double seconds = 0;
     bool limit_hit = false;
+    PageFaults faults;  // taken during the timed parse calls only
     using clock = std::chrono::steady_clock;
     while (const auto got = reader.next(keep)) {
         const std::size_t n = *got;
@@ -331,9 +344,13 @@ bool throughput_pass(const Options& o) {
             std::uint64_t done = total.messages + total.skipped + total.bad_length;
             len = prefix_of_frames(reader.data(), n, o.max_messages - done);
         }
+        const PageFaults before = page_faults();
         auto t0 = clock::now();
         ParseStats s = fastbook::itch::parse(reader.data(), len, *builder);
         auto t1 = clock::now();
+        const PageFaults after = page_faults();
+        faults.minor += after.minor - before.minor;
+        faults.major += after.major - before.major;
         seconds += std::chrono::duration<double>(t1 - t0).count();
         add(total, s);
         bytes += s.consumed;
@@ -355,26 +372,16 @@ bool throughput_pass(const Options& o) {
                   << seconds * 1e9 / static_cast<double>(frames) << " ns/message mean (all "
                   << frames << " frames)\n";
     }
-    print_book_errors(*builder, builder->bad_side());
+    std::cout << "  page faults during parse: minor=" << faults.minor << " major=" << faults.major
+              << "\n";
+    print_book_errors(*builder);
     return limit_hit || check_tail(keep);
 }
 
-bool changes_book(char t) {
-    switch (t) {
-        case 'A':
-        case 'F':
-        case 'E':
-        case 'C':
-        case 'X':
-        case 'D':
-        case 'U':
-            return true;
-        default:
-            return false;
-    }
-}
-
+// Message types that change the book. The order is the order of the latency table rows.
 constexpr std::string_view kTypes = "AFECXDU";
+
+bool changes_book(char t) { return kTypes.find(t) != std::string_view::npos; }
 
 bool latency_pass(const Options& o, double ghz) {
     auto builder = std::make_unique<OrderBookBuilder>();
@@ -385,6 +392,7 @@ bool latency_pass(const Options& o, double ghz) {
     std::uint64_t timed = 0;
     std::size_t keep = 0;
     bool stop = false;
+    const PageFaults before = page_faults();
     while (!stop) {
         const auto got = reader.next(keep);
         if (!got) break;
@@ -417,12 +425,15 @@ bool latency_pass(const Options& o, double ghz) {
         }
         keep = n - pos;
     }
+    const PageFaults after = page_faults();
 
     auto ns = [&](std::uint64_t ticks) { return static_cast<double>(ticks) / ghz; };
     std::cout << "latency pass (decode + book update per message, TSC)\n";
     print_stats(total);
     std::cout << "  timed=" << all.total() << " warmup dropped=" << std::min(timed, o.warmup)
               << "\n";
+    std::cout << "  page faults during pass: minor=" << after.minor - before.minor
+              << " major=" << after.major - before.major << "\n";
     std::cout << "  " << std::left << std::setw(4) << "type" << std::right << std::setw(13)
               << "count" << std::setw(10) << "p50 ns" << std::setw(10) << "p99 ns" << std::setw(10)
               << "p99.9 ns" << std::setw(11) << "p99.99 ns" << std::setw(12) << "max ns" << "\n";
@@ -439,7 +450,7 @@ bool latency_pass(const Options& o, double ghz) {
         char name[2] = {kTypes[i], '\0'};
         row(name, by_type[i]);
     }
-    print_book_errors(*builder, builder->bad_side());
+    print_book_errors(*builder);
     std::cout << "\nREADME row: | " << o.path << " | p50 " << ns(all.quantile(0.5)) << " ns | p99 "
               << ns(all.quantile(0.99)) << " ns | p99.9 " << ns(all.quantile(0.999)) << " ns | max "
               << ns(all.max()) << " ns |\n";
@@ -456,6 +467,7 @@ int main(int argc, char** argv) {
     std::cout << "cpu: " << cpu_model().c_str() << ", running on cpu " << ::sched_getcpu() << "\n";
     std::cout << "kernel: " << u.sysname << " " << u.release << "\n";
     std::cout << "compiler: " << __VERSION__ << "\n";
+    std::cout << "build: " << FASTBOOK_BUILD_TYPE << ", flags: " << FASTBOOK_CXX_FLAGS << "\n";
     std::cout << "tsc: " << std::fixed << std::setprecision(3) << ghz
               << " GHz, empty timer pair: " << std::setprecision(1)
               << static_cast<double>(timer_overhead_ticks()) / ghz << " ns (not subtracted)\n\n";
