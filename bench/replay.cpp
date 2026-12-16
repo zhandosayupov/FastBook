@@ -2,7 +2,7 @@
 // Usage: fastbook_replay FILE [--warmup N] [--max-messages N] [--chunk-mb N]
 //                       [--pass throughput|latency|both]
 // Parameters:
-//   FILE: uncompressed ITCH 5.0 file, or /dev/stdin
+//   FILE: uncompressed ITCH 5.0 file, or /dev/stdin (a pipe needs a single --pass)
 //   --warmup N: drop the first N timed messages from the histograms (default 1M)
 //   --max-messages N: stop after N frames, counting skipped and bad ones (default 0 = whole file)
 //   --chunk-mb N: read N MB at a time (default 64)
@@ -13,6 +13,7 @@
 #include <fastbook/utils/byte_order.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <x86intrin.h>
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +31,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -149,7 +152,10 @@ public:
     ChunkReader(const ChunkReader&) = delete;
     ChunkReader& operator=(const ChunkReader&) = delete;
 
-    std::size_t next(std::size_t keep) {
+    // Moves the last `keep` bytes to the front and fills the rest of the buffer. Returns the
+    // number of bytes held, or nullopt at end of file. The buffer is at least 1 MB and a frame is
+    // at most 65537 bytes, so there is always room to read: no new bytes means end of file.
+    std::optional<std::size_t> next(std::size_t keep) {
         if (keep > 0) {
             std::memmove(buf_.data(), buf_.data() + used_ - keep, keep);
         }
@@ -166,7 +172,8 @@ public:
             n += static_cast<std::size_t>(r);
         }
         used_ = n;
-        return n == keep ? 0 : n;
+        if (n == keep) return std::nullopt;
+        return n;
     }
 
     const std::uint8_t* data() const { return buf_.data(); }
@@ -196,25 +203,30 @@ Options parse_args(int argc, char** argv) {
     Options o;
     for (int i = 1; i < argc; ++i) {
         std::string_view a = argv[i];
-        auto value = [&]() -> std::uint64_t {
+        auto text = [&]() -> std::string_view {
             if (i + 1 >= argc) {
                 std::cerr << "missing value for " << argv[i] << "\n";
                 std::exit(2);
             }
-            return std::strtoull(argv[++i], nullptr,
-                                 10);  // NOLINT(cert-err34-c) strtoull returns 0 on error, which is
-                                       // fine for our options
+            return argv[++i];
+        };
+        auto value = [&]() -> std::uint64_t {
+            const std::string_view v = text();
+            const char* end = v.data() + v.size();
+            std::uint64_t number = 0;
+            const auto [ptr, ec] = std::from_chars(v.data(), end, number);
+            if (ec != std::errc{} || ptr != end) {
+                std::cerr << "not a number: " << v << "\n";
+                std::exit(2);
+            }
+            return number;
         };
         if (a == "--warmup") {
             o.warmup = value();
         } else if (a == "--max-messages") {
             o.max_messages = value();
         } else if (a == "--pass") {
-            if (i + 1 >= argc) {
-                std::cerr << "missing value for --pass\n";
-                std::exit(2);
-            }
-            std::string_view v = argv[++i];
+            const std::string_view v = text();
             o.run_throughput = v == "throughput" || v == "both";
             o.run_latency = v == "latency" || v == "both";
             if (!o.run_throughput && !o.run_latency) {
@@ -239,6 +251,13 @@ Options parse_args(int argc, char** argv) {
         std::cerr << "usage: " << argv[0]
                   << " FILE [--max-messages N] [--warmup N] [--chunk-mb N]"
                      " [--pass throughput|latency|both]\n";
+        std::exit(2);
+    }
+    // Each pass opens the file again, so a pipe would leave the second pass with no input.
+    struct stat st {};
+    if (o.run_throughput && o.run_latency && ::stat(o.path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        std::cerr << "both passes need a regular file; with a pipe use --pass throughput or "
+                     "--pass latency\n";
         std::exit(2);
     }
     return o;
@@ -305,7 +324,8 @@ bool throughput_pass(const Options& o) {
     double seconds = 0;
     bool limit_hit = false;
     using clock = std::chrono::steady_clock;
-    while (std::size_t n = reader.next(keep)) {
+    while (const auto got = reader.next(keep)) {
+        const std::size_t n = *got;
         std::size_t len = n;
         if (o.max_messages) {  // cut before the timer starts
             std::uint64_t done = total.messages + total.skipped + total.bad_length;
@@ -317,6 +337,7 @@ bool throughput_pass(const Options& o) {
         seconds += std::chrono::duration<double>(t1 - t0).count();
         add(total, s);
         bytes += s.consumed;
+        // Measured from n, not len: the bytes past a --max-messages cut are still unconsumed.
         keep = n - s.consumed;
         if (o.max_messages && total.messages + total.skipped + total.bad_length >= o.max_messages) {
             limit_hit = true;
@@ -365,8 +386,9 @@ bool latency_pass(const Options& o, double ghz) {
     std::size_t keep = 0;
     bool stop = false;
     while (!stop) {
-        std::size_t n = reader.next(keep);
-        if (n == 0) break;
+        const auto got = reader.next(keep);
+        if (!got) break;
+        const std::size_t n = *got;
         const std::uint8_t* data = reader.data();
         std::size_t pos = 0;
         while (n - pos >= 2) {

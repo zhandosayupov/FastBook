@@ -12,6 +12,9 @@ add_executable(fastbook_bench smoke_bench.cpp)
 target_include_directories(fastbook_bench PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(fastbook_bench PRIVATE fastbook_warnings benchmark::benchmark_main)
 
-add_executable(fastbook_replay replay.cpp)
-target_include_directories(fastbook_replay PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(fastbook_replay PRIVATE fastbook_core fastbook_itch fastbook_warnings)
+# replay.cpp uses rdtsc, sched_getcpu and /proc/cpuinfo.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(fastbook_replay replay.cpp)
+  target_include_directories(fastbook_replay PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(fastbook_replay PRIVATE fastbook_core fastbook_itch fastbook_warnings)
+endif()

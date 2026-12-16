@@ -1,0 +1,11 @@
+file: /dev/stdin
+cpu: 11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz, running on cpu 2
+kernel: Linux 5.10.16.3-microsoft-standard-WSL2
+compiler: 13.3.0
+tsc: 1.690 GHz, empty timer pair: 13.0 ns (not subtracted)
+
+throughput pass (no per-message timer)
+  messages decoded=862022828 skipped(not book)=13258434 bad_length=0
+  bytes=27805487379 parse+book time=494.3 s
+  1.8 M messages/s, 564.8 ns/message mean (all 875281262 frames)
+  564.8 ns/message mean (all 875281262 frames)
