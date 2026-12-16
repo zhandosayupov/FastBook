@@ -4,7 +4,7 @@
 // Parameters:
 //   FILE: uncompressed ITCH 5.0 file, or /dev/stdin
 //   --warmup N: drop the first N timed messages from the histograms (default 1M)
-//   --max-messages N: stop after N messages decoded (default 0 = whole file)
+//   --max-messages N: stop after N frames, counting skipped and bad ones (default 0 = whole file)
 //   --chunk-mb N: read N MB at a time (default 64)
 //   --pass: which pass to run (latency/throughput)
 #include <fastbook/itch/order_book_builder.h>
@@ -271,6 +271,19 @@ void print_stats(const ParseStats& s) {
               << " bad_length=" << s.bad_length << "\n";
 }
 
+// Length of the prefix of data that holds at most `limit` complete frames. Returns n if the
+// chunk has fewer, so that parse() still sees the incomplete tail.
+std::size_t prefix_of_frames(const std::uint8_t* data, std::size_t n, std::uint64_t limit) {
+    std::size_t pos = 0;
+    for (std::uint64_t count = 0; count < limit; ++count) {
+        if (n - pos < 2) return n;
+        std::size_t frame = 2 + fastbook::utils::read_uint16_be(data + pos);
+        if (n - pos < frame) return n;
+        pos += frame;
+    }
+    return pos;
+}
+
 void throughput_pass(const Options& o) {
     auto builder = std::make_unique<OrderBookBuilder>();
     ChunkReader reader(o.path, o.chunk);
@@ -280,22 +293,33 @@ void throughput_pass(const Options& o) {
     double seconds = 0;
     using clock = std::chrono::steady_clock;
     while (std::size_t n = reader.next(keep)) {
+        std::size_t len = n;
+        if (o.max_messages) {  // cut before the timer starts
+            std::uint64_t done = total.messages + total.skipped + total.bad_length;
+            len = prefix_of_frames(reader.data(), n, o.max_messages - done);
+        }
         auto t0 = clock::now();
-        ParseStats s = fastbook::itch::parse(reader.data(), n, *builder);
+        ParseStats s = fastbook::itch::parse(reader.data(), len, *builder);
         auto t1 = clock::now();
         seconds += std::chrono::duration<double>(t1 - t0).count();
         add(total, s);
         bytes += s.consumed;
         keep = n - s.consumed;
-        if (o.max_messages && total.messages + total.skipped >= o.max_messages) break;
+        if (o.max_messages && total.messages + total.skipped + total.bad_length >= o.max_messages) {
+            break;
+        }
     }
     std::uint64_t frames = total.messages + total.skipped + total.bad_length;
     std::cout << "throughput pass (no per-message timer)\n";
     print_stats(total);
     std::cout << "  bytes=" << bytes << " parse+book time=" << seconds << " s\n";
-    std::cout << "  " << static_cast<double>(frames) / seconds / 1e6 << " M messages/s, "
-              << seconds * 1e9 / static_cast<double>(frames) << " ns/message mean (all " << frames
-              << " frames)\n";
+    if (frames == 0 || seconds <= 0) {
+        std::cout << "  no frames read, no rate to report\n";
+    } else {
+        std::cout << "  " << static_cast<double>(frames) / seconds / 1e6 << " M messages/s, "
+                  << seconds * 1e9 / static_cast<double>(frames) << " ns/message mean (all "
+                  << frames << " frames)\n";
+    }
     print_book_errors(*builder, builder->bad_side());
 }
 
@@ -348,7 +372,8 @@ void latency_pass(const Options& o, double ghz) {
             }
             add(total, s);
             pos += frame;
-            if (o.max_messages && total.messages + total.skipped >= o.max_messages) {
+            if (o.max_messages &&
+                total.messages + total.skipped + total.bad_length >= o.max_messages) {
                 stop = true;
                 break;
             }
