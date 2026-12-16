@@ -1,0 +1,13 @@
+file: /dev/stdin
+cpu: 11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz, running on cpu 2
+kernel: Linux 5.10.16.3-microsoft-standard-WSL2
+compiler: 13.3.0
+build: Release, flags: -O2 -DNDEBUG
+tsc: 1.690 GHz, empty timer pair: 37.9 ns (not subtracted)
+
+throughput pass (no per-message timer)
+  messages decoded=363118215 skipped(not book)=5248419 bad_length=0
+  bytes=11245883092 parse+book time=141.2 s
+  2.6 M messages/s, 383.3 ns/message mean (all 368366634 frames)
+  page faults during parse: minor=60636 major=0
+  book errors: order_id_exists=0 order_id_not_found=0 insufficient_quantity=0 invalid_quantity=0 bad_side=0

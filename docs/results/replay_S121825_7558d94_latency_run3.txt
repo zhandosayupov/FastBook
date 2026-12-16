@@ -1,0 +1,23 @@
+file: /dev/stdin
+cpu: 11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz, running on cpu 2
+kernel: Linux 5.10.16.3-microsoft-standard-WSL2
+compiler: 13.3.0
+build: Release, flags: -O2 -DNDEBUG
+tsc: 1.690 GHz, empty timer pair: 10.7 ns (not subtracted)
+
+latency pass (decode + book update per message, TSC)
+  messages decoded=862022828 skipped(not book)=13258434 bad_length=0
+  timed=861022828 warmup dropped=1000000
+  page faults during pass: minor=173361 major=0
+  type        count    p50 ns    p99 ns  p99.9 ns  p99.99 ns      max ns
+  all     861022828       406      1609      4576      19393    30756709
+  A       311324133       355      1367      4338      19393    30756709
+  F         4197744       359      1500      6060      21818    20100038
+  E        15990976       339      1570      4221      18181     1021760
+  C          511972       110      1345      2079      12121      141586
+  X        13010115       288      1493      4044      18181     1831974
+  D       302255075       387      1586      4509      18181    10499534
+  U       213732813       542      1799      5454      21818    11588849
+  book errors: order_id_exists=0 order_id_not_found=0 insufficient_quantity=0 invalid_quantity=0 bad_side=0
+
+README row: | /dev/stdin | p50 406 ns | p99 1609 ns | p99.9 4576 ns | max 30756709 ns |
