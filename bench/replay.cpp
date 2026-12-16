@@ -222,7 +222,12 @@ Options parse_args(int argc, char** argv) {
                 std::exit(2);
             }
         } else if (a == "--chunk-mb") {
-            o.chunk = static_cast<std::size_t>(value()) << 20;
+            const std::uint64_t mb = value();
+            if (mb < 1) {
+                std::cerr << "--chunk-mb must be at least 1\n";
+                std::exit(2);
+            }
+            o.chunk = static_cast<std::size_t>(mb) << 20;
         } else if (!a.empty() && a[0] != '-' && o.path == nullptr) {
             o.path = argv[i];
         } else {
@@ -266,6 +271,13 @@ void print_book_errors(const OrderBookBuilder& builder, std::size_t bad_side) {
               << "\n";
 }
 
+// Bytes left over at end of file mean the last frame is cut off.
+bool check_tail(std::size_t tail) {
+    if (tail == 0) return true;
+    std::cerr << "truncated input: " << tail << " bytes of an incomplete frame at end of file\n";
+    return false;
+}
+
 void print_stats(const ParseStats& s) {
     std::cout << "  messages decoded=" << s.messages << " skipped(not book)=" << s.skipped
               << " bad_length=" << s.bad_length << "\n";
@@ -284,13 +296,14 @@ std::size_t prefix_of_frames(const std::uint8_t* data, std::size_t n, std::uint6
     return pos;
 }
 
-void throughput_pass(const Options& o) {
+bool throughput_pass(const Options& o) {
     auto builder = std::make_unique<OrderBookBuilder>();
     ChunkReader reader(o.path, o.chunk);
     ParseStats total;
     std::size_t keep = 0;
     std::uint64_t bytes = 0;
     double seconds = 0;
+    bool limit_hit = false;
     using clock = std::chrono::steady_clock;
     while (std::size_t n = reader.next(keep)) {
         std::size_t len = n;
@@ -306,6 +319,7 @@ void throughput_pass(const Options& o) {
         bytes += s.consumed;
         keep = n - s.consumed;
         if (o.max_messages && total.messages + total.skipped + total.bad_length >= o.max_messages) {
+            limit_hit = true;
             break;
         }
     }
@@ -321,6 +335,7 @@ void throughput_pass(const Options& o) {
                   << frames << " frames)\n";
     }
     print_book_errors(*builder, builder->bad_side());
+    return limit_hit || check_tail(keep);
 }
 
 bool changes_book(char t) {
@@ -340,7 +355,7 @@ bool changes_book(char t) {
 
 constexpr std::string_view kTypes = "AFECXDU";
 
-void latency_pass(const Options& o, double ghz) {
+bool latency_pass(const Options& o, double ghz) {
     auto builder = std::make_unique<OrderBookBuilder>();
     ChunkReader reader(o.path, o.chunk);
     Histogram all;
@@ -406,6 +421,7 @@ void latency_pass(const Options& o, double ghz) {
     std::cout << "\nREADME row: | " << o.path << " | p50 " << ns(all.quantile(0.5)) << " ns | p99 "
               << ns(all.quantile(0.99)) << " ns | p99.9 " << ns(all.quantile(0.999)) << " ns | max "
               << ns(all.max()) << " ns |\n";
+    return stop || check_tail(keep);
 }
 }  // namespace
 
@@ -421,8 +437,9 @@ int main(int argc, char** argv) {
     std::cout << "tsc: " << std::fixed << std::setprecision(3) << ghz
               << " GHz, empty timer pair: " << std::setprecision(1)
               << static_cast<double>(timer_overhead_ticks()) / ghz << " ns (not subtracted)\n\n";
-    if (o.run_throughput) throughput_pass(o);
+    bool ok = true;
+    if (o.run_throughput) ok = throughput_pass(o);
     if (o.run_throughput && o.run_latency) std::cout << "\n";
-    if (o.run_latency) latency_pass(o, ghz);
-    return 0;
+    if (o.run_latency) ok = latency_pass(o, ghz) && ok;
+    return ok ? 0 : 1;
 }
